@@ -81,6 +81,22 @@ export function registerPageAgentTool() {
     }
   }
 
+  // ─── 辅助：清理 AI 通过 executeJavascript 创建的调试残留元素 ──────────────
+  // AI 在操作失败时常向 body 插入调试 div（如 select-debug、vpc-info 等），
+  // 这些元素不会被自动清理，会残留在页面中影响 UI 和 A11y 树。
+  // SDK 自身元素（mask 遮罩层、高亮提示效果）不会被清理。
+  function cleanupAiDebugResidue() {
+    for (const child of Array.from(document.body.children)) {
+      // 跳过 SDK 自身元素
+      if (child.id === 'page-agent-runtime_simulator-mask') continue
+      if (child.classList.contains('next-sdk-tool-overlay')) continue
+      // 匹配调试元素 ID 模式：包含 debug、或以 -info/_info 结尾
+      if (child.id && /debug|-info$|_info$/i.test(child.id)) {
+        child.remove()
+      }
+    }
+  }
+
   // ─── 核心：构建 browserState 响应（全量 or 增量 Diff）────────────────────
   async function buildBrowserStateResponse(responseMode: 'full' | 'diff' | 'both' = 'diff'): Promise<{ content: Array<{ type: string; text: string }> }> {
     const url = window.location.href
@@ -89,6 +105,9 @@ export function registerPageAgentTool() {
     // 获取用户自定义黑名单与白名单
     const blacklist = (window.__webmcpcli_interactiveBlacklist ?? []) as Element[]
     const whitelist = (window.__webmcpcli_interactiveWhitelist ?? []) as Element[]
+
+    // 构建 A11y 树前清理 AI 调试残留，避免污染页面状态
+    cleanupAiDebugResidue()
 
     // 生成语义化 ARIA YAML 树 + 刷新 refMap
     const { yaml, refMap } = buildA11yTree(document.body, blacklist, whitelist)
@@ -141,7 +160,17 @@ export function registerPageAgentTool() {
           if (args.index === undefined) return errContent('点击结果: 缺少元素索引')
           const el = currentRefMap.get(args.index)
           if (!el) return errContent(`点击结果: 无效的 ref 索引 ${args.index}，请先调用 browserState 刷新页面状态`)
-          await clickElement(el)
+          // 若 ref 指向 shadow host，解析其内部真正的可点击元素（与 fill/select 一致）
+          // clickElement 派发的合成 pointer/mouse 事件 composed:false 无法穿透 shadow boundary，
+          // 需定位到 shadow 树内部的真实可点击元素，使事件在 shadow 树内被组件监听器接收
+          let targetEl = el as HTMLElement
+          if (el.shadowRoot && !(el instanceof HTMLButtonElement) && !(el instanceof HTMLAnchorElement)) {
+            const innerClickable = el.shadowRoot.querySelector('button, a, [role="button"], [role="link"]') as HTMLElement | null
+            if (innerClickable) {
+              targetEl = innerClickable
+            }
+          }
+          await clickElement(targetEl)
           // 操作成功后自动返回 diff/both/full
           return buildBrowserStateResponse(mode)
 
@@ -218,8 +247,17 @@ export function registerPageAgentTool() {
         // ── executeJavascript：执行任意 JS ────────────────────────────────
         } else if (args.action === 'executeJavascript') {
           if (!args.script) return errContent('脚本执行异常: 缺少javascript代码')
+          // 快照 body 直接子元素，执行后清理 AI 新增的调试残留
+          const bodyChildrenBefore = new Set(Array.from(document.body.children))
           // eslint-disable-next-line no-new-func
           const result = await new Function(`return (async () => { ${args.script} })()`)()
+          // 清理 executeJavascript 期间新增的 body 直接子元素（AI 调试残留）
+          for (const child of Array.from(document.body.children)) {
+            if (bodyChildrenBefore.has(child)) continue
+            if (child.id === 'page-agent-runtime_simulator-mask') continue
+            if (child.classList.contains('next-sdk-tool-overlay')) continue
+            child.remove()
+          }
           await pageController.hideMask()
           return {
             content: [{ type: 'text', text: `脚本执行结果: ${JSON.stringify(result)}` }]
