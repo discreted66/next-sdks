@@ -1,5 +1,10 @@
 export default function registerFinanceTools() {
-  ;(document as any).modelContext.registerTool({
+  const modelContext = (document as any).modelContext || (navigator as any).modelContext
+  if (!modelContext) {
+    console.warn('[finance] modelContext not available, skip registerFinanceTools')
+    return
+  }
+  modelContext.registerTool({
     name: 'finance_summary_query',
     description: '【财务管理工具】查询电商平台的整体收入、支出和待结算金额等核心财务指标',
     inputSchema: {

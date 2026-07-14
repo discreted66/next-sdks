@@ -616,10 +616,18 @@ const _registeredTools = new Map<string, any>()
 export function setupModelContextBridge() {
   if (typeof document === 'undefined') return
   const doc = document as any
-  const nativeCtx = doc.modelContext
+  const nav = typeof navigator !== 'undefined' ? (navigator as any) : undefined
+
+  // 兼容 document.modelContext 与 navigator.modelContext（不同浏览器/polyfill 挂载位置不同）
+  const nativeCtx = doc.modelContext || nav?.modelContext
 
   // 如果不存在或者已经被拦截过，则不处理
   if (!nativeCtx || nativeCtx.__isNextSdkBridgeSetup) return
+
+  // 若 modelContext 仅存在于 navigator 上，同步挂载到 document 以保持向后兼容
+  if (!doc.modelContext && nav?.modelContext) {
+    doc.modelContext = nav.modelContext
+  }
 
   // 挂载全局查询函数，供 content script（隔离沙箱）访问
   // 注意：必须强制覆盖，不检查是否已存在。
