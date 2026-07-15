@@ -36,7 +36,10 @@ export function buildVNode(
 
   const role = inferRole(el)
   const tokens = getStateTokens(el, exposedAttributes, errorSelectors, warningSelectors)
-  
+  // 检测元素是否携带 tooltip/help tip 文本（title / aria-describedby / data-tooltip / 框架级）
+  // 非交互元素也可能有 tooltip，需分配 ref 使 AI 能 hover 触发动态 tip
+  const hasTooltip = tokens.some(t => t.startsWith('tooltip='))
+
   let name = computeAccessibleName(el as HTMLElement)
   const isTrulyInteractive = isTabbable(el as HTMLElement)
   const isVisuallyClickable = tokens.includes('cursor=pointer')
@@ -54,9 +57,29 @@ export function buildVNode(
     const isDropdown = tag === 'select' || role === 'combobox' || role === 'listbox'
     if (!isDropdown) {
       const isInteractiveTag = ['button', 'a', 'input', 'textarea', 'li', 'label'].includes(tag)
-      if (isTrulyInteractive || isWhitelisted || isVisuallyClickable || isInteractiveTag || role === 'listitem' || role === 'option') {
+      if (isTrulyInteractive || isWhitelisted || isVisuallyClickable || isInteractiveTag || role === 'listitem' || role === 'option' || role === 'button') {
         name = collectDescendantText(el)
       }
+    }
+  }
+
+  // 框架级 icon 组件（如 Tiny3 ti-icon）的 name 属性作为无障碍名称兜底。
+  // 对帮助/提示类图标使用人类可读名称，避免 AI 无法理解 "cloudx-action-help" 等框架内部命名。
+  if (!name.trim() && role === 'button') {
+    const iconName = el.getAttribute('name') || ''
+    if (iconName.includes('help') || iconName.includes('tip') || iconName.includes('info')) {
+      name = '帮助'
+    } else if (iconName.trim()) {
+      name = iconName.trim()
+    }
+  }
+
+  // 有 tooltip 的元素如果无名称，从 tooltip token 提取文本作为兜底名称，
+  // 确保 AI 在 A11y 树中能辨识该元素（非交互文本也有 tooltip 场景）
+  if (!name.trim() && hasTooltip) {
+    const tooltipToken = tokens.find(t => t.startsWith('tooltip='))
+    if (tooltipToken) {
+      name = tooltipToken.replace(/^tooltip="/, '').replace(/"$/, '')
     }
   }
 
@@ -81,10 +104,13 @@ export function buildVNode(
   //
   // 例外：<a>/<button>/<input> 等语义性交互标签，无论祖先是否已有 ref，
   // 始终强制分配 ref，因为它们在 HTML 语义上就是独立的操作单元。
+  // 框架级 role 覆盖为 button 的非标准元素（如 tp-helptip ti-icon）同理：
+  // 它们语义上就是按钮，即使祖先已有 ref 也应独立可操作（hover/click）。
   const tagName = el.tagName.toLowerCase()
   const isSemanticInteractiveTag =
     (tagName === 'a' && el.hasAttribute('href')) ||
-    (['button', 'input', 'select', 'textarea'].includes(tagName) && !el.hasAttribute('disabled'))
+    (['button', 'input', 'select', 'textarea'].includes(tagName) && !el.hasAttribute('disabled')) ||
+    (role === 'button' && isVisuallyClickable && !['button', 'a', 'input', 'select', 'textarea'].includes(tagName))
 
   // 虽然有些元素有 tabindex="0" (isTrulyInteractive)，但如果它是 generic 且没有 cursor:pointer，
   // 往往是开发者加的结构化 focus 容器（如 tp-card），而非真正的可交互按钮，我们在此过滤掉它们。
@@ -95,6 +121,7 @@ export function buildVNode(
     isWhitelisted ||
     isLabelFor ||
     isSemanticInteractiveTag ||
+    hasTooltip ||
     (!ancestorIsInteractive && isVisuallyClickable && (role !== 'generic' || name !== ''))
 
   let ref: number | undefined

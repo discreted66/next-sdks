@@ -5,16 +5,25 @@
  */
 
 import { isFocusable, isTabbable } from 'tabbable'
-import { TAG_ROLE_MAP, INPUT_TYPE_ROLE, DEFAULT_ERROR_SELECTORS, DEFAULT_WARNING_SELECTORS } from './constants'
+import { TAG_ROLE_MAP, INPUT_TYPE_ROLE, DEFAULT_ERROR_SELECTORS, DEFAULT_WARNING_SELECTORS, DEFAULT_ROLE_OVERRIDES, type RoleOverride } from './constants'
 
 /**
  * 获取元素的 ARIA 角色
- * 优先级：显式 role 属性 > 标签隐式角色 > 'generic'
+ * 优先级：显式 role 属性 > 框架级 role 覆盖 > 标签隐式角色 > 'generic'
  */
 export function inferRole(el: Element): string {
   const explicit = el.getAttribute('role')
   if (explicit && explicit !== 'presentation' && explicit !== 'none') {
     return explicit
+  }
+  // 框架级 role 覆盖：通过 CSS 选择器匹配非标准 UI 组件（如华为云 Tiny3 Tabs）
+  const overrides = ((window as any).__webmcpcli_roleOverrides ?? DEFAULT_ROLE_OVERRIDES) as RoleOverride[]
+  for (const { selector, role } of overrides) {
+    try {
+      if (el.matches(selector)) return role
+    } catch {
+      // 忽略无效选择器
+    }
   }
   const tag = el.tagName.toLowerCase()
   if (tag === 'input') {
@@ -100,6 +109,13 @@ export function getStateTokens(
   // link 元素：检测 target=_blank，提示 Agent 该链接会在新标签页打开
   if (el.tagName.toLowerCase() === 'a' && el.getAttribute('target') === '_blank') {
     tokens.push('opens-new-tab')
+  }
+
+  // Tooltip / 帮助提示文本检测：提取 title、aria-describedby、框架级 tooltip 内容
+  // 即使 tooltip 隐藏，也让 AI 能读到提示文本，无需 hover 即可获取帮助信息
+  const tooltipText = extractTooltipText(el)
+  if (tooltipText) {
+    tokens.push(`tooltip="${tooltipText}"`)
   }
 
   // 检测 CSS 激活/选中状态类名（用于未使用标准 ARIA 的 Tab/选项组件，如华为云镜像选择）
@@ -263,4 +279,86 @@ export function getComposedChildren(el: Element): Element[] {
     }
   }
   return result
+}
+
+/**
+ * 提取元素的 tooltip / 帮助提示文本
+ *
+ * 按以下优先级查找（返回首个非空结果）：
+ * 1. title 属性
+ * 2. aria-describedby 引用的元素文本
+ * 3. data-tooltip / data-tips 自定义属性
+ * 4. 框架级 tooltip 内容（如 Tiny3 tp-helptip 内的 .tp-helptip-label 文本）
+ *
+ * 即使 tooltip 容器被隐藏（display:none / opacity:0），也提取其文本内容，
+ * 让 AI 无需 hover 即可获取帮助信息。
+ */
+function extractTooltipText(el: Element): string {
+  // 1. title 属性
+  const title = el.getAttribute('title')
+  if (title && title.trim()) {
+    return title.trim().replace(/"/g, '\\"').substring(0, 200)
+  }
+
+  // 2. aria-describedby → 查找引用元素的文本（即使隐藏也提取）
+  const describedby = el.getAttribute('aria-describedby')
+  if (describedby) {
+    for (const id of describedby.split(/\s+/)) {
+      const ref = document.getElementById(id)
+      if (ref) {
+        const text = (ref.textContent || '').trim().replace(/\s+/g, ' ')
+        if (text) {
+          return text.replace(/"/g, '\\"').substring(0, 200)
+        }
+      }
+    }
+  }
+
+  // 3. data-tooltip / data-tips 自定义属性
+  for (const attr of ['data-tooltip', 'data-tips', 'data-tip']) {
+    const val = el.getAttribute(attr)
+    if (val && val.trim()) {
+      return val.trim().replace(/"/g, '\\"').substring(0, 200)
+    }
+  }
+
+  // 4. 框架级 tooltip 内容检测
+  // Tiny3 tp-helptip: 查找子元素 .tp-helptip-label 的文本
+  const tag = el.tagName.toLowerCase()
+  if (tag === 'tp-helptip' || el.closest('tp-helptip')) {
+    const helptipRoot = tag === 'tp-helptip' ? el : el.closest('tp-helptip')!
+    const label = helptipRoot.querySelector('.tp-helptip-label, [class*="tp-helptip-label"]')
+    if (label) {
+      const text = (label.textContent || '').trim()
+      if (text) {
+        return text.replace(/"/g, '\\"').substring(0, 200)
+      }
+    }
+  }
+
+  // 4b. 框架级 overflow tooltip 指令
+  // Tiny3 tioverflow: 文本截断时 hover 显示完整文本，tooltip 内容 = 元素自身文本
+  // Angular Material matTooltip: 属性值即 tooltip 文本
+  if (el.hasAttribute('tioverflow') || el.hasAttribute('tiOverflow')) {
+    const text = (el.textContent || '').trim().replace(/\s+/g, ' ')
+    if (text) {
+      return text.replace(/"/g, '\\"').substring(0, 200)
+    }
+  }
+  const matTooltip = el.getAttribute('mattooltip') || el.getAttribute('matTooltip')
+  if (matTooltip && matTooltip.trim()) {
+    return matTooltip.trim().replace(/"/g, '\\"').substring(0, 200)
+  }
+
+  // 5. 动态 tooltip 缓存（scanForDynamicTooltips 自动 hover 扫描发现）
+  // 覆盖无任何静态标识但 hover 后会弹出 tip 的元素
+  const dynamicCache = window.__webmcpcli_dynamicTooltipCache
+  if (dynamicCache) {
+    const cached = dynamicCache.get(el)
+    if (cached) {
+      return cached.replace(/"/g, '\\"').substring(0, 200)
+    }
+  }
+
+  return ''
 }

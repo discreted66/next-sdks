@@ -90,6 +90,31 @@ export const TAG_ROLE_MAP: Record<string, string> = {
   ul: 'list',
 }
 
+/**
+ * 框架级 role 覆盖规则
+ *
+ * 当元素没有显式 role 属性时，按 CSS 选择器匹配框架特有 class 模式，
+ * 推断出符合 ARIA 语义的 role，使无障碍树能正确识别非标准 UI 组件。
+ *
+ * 优先级：显式 role 属性 > 框架 role 覆盖 > 标签隐式映射 > generic
+ */
+export interface RoleOverride {
+  /** CSS 选择器，匹配则应用该 role */
+  selector: string
+  /** 覆盖后的 ARIA 角色 */
+  role: string
+}
+
+export const DEFAULT_ROLE_OVERRIDES: RoleOverride[] = [
+  // Tiny3 Tabs（华为云 Tiny3 框架）
+  { selector: 'ul.ti3-tabs', role: 'tablist' },
+  { selector: 'li.ti3-tab-li', role: 'tab' },
+  { selector: 'ti-tab.ti3-tab-pane', role: 'tabpanel' },
+  // Tiny3 Tooltip / Helptip（华为云帮助提示触发器）
+  { selector: 'tp-helptip', role: 'button' },
+  { selector: 'tp-helptip ti-icon', role: 'button' },
+]
+
 // input[type=*] 的角色覆盖
 export const INPUT_TYPE_ROLE: Record<string, string> = {
   button: 'button',

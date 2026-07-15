@@ -8,10 +8,10 @@ import { SimulatorMask } from './page-agent-mask/SimulatorMask'
 import { highlight, unhighlight, globalRemoveListener } from './page-agent-highlight'
 import { setupPageAgentToolEventBridge } from './page-agent-tool-event'
 
-import { DEFAULT_ERROR_SELECTORS, DEFAULT_DIALOG_SELECTORS, type PageAgentToolOptions } from './constants'
+import { DEFAULT_ERROR_SELECTORS, DEFAULT_DIALOG_SELECTORS, DEFAULT_TOOLTIP_SELECTORS, DEFAULT_ROLE_OVERRIDES, type PageAgentToolOptions } from './constants'
 import { inputSchema, type PageAgentToolInput } from './schema'
 import type { ActionContext } from './context'
-import { detectPageDialog, detectValidationErrors } from './utils/dom'
+import { detectPageDialog, detectValidationErrors, detectVisibleTooltips, scanForDynamicTooltips } from './utils/dom'
 
 import { handleBrowserState } from './handlers/browserState'
 import { handleClick } from './handlers/click'
@@ -20,6 +20,7 @@ import { handleSelect } from './handlers/select'
 import { handleScroll } from './handlers/scroll'
 import { handleExecuteJavascript } from './handlers/executeJavascript'
 import { handleSearchTree } from './handlers/searchTree'
+import { handleHover } from './handlers/hover'
 
 /** 在浏览器页面中注册 page-agent-tool, 用于页面的内容获取和操作，页面的动效 */
 export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
@@ -38,6 +39,8 @@ export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
   window.__webmcpcli_errorSelectors = window.__webmcpcli_errorSelectors || DEFAULT_ERROR_SELECTORS
   // 模态弹窗选择器：同上
   window.__webmcpcli_dialogSelectors = window.__webmcpcli_dialogSelectors || DEFAULT_DIALOG_SELECTORS
+  // 框架级 role 覆盖：默认覆盖 Tiny3 等框架的非标准组件，站点可通过 window.__webmcpcli_roleOverrides 覆盖
+  window.__webmcpcli_roleOverrides = window.__webmcpcli_roleOverrides || DEFAULT_ROLE_OVERRIDES
 
   // 保留 PageController ，先关闭内置mask, 再手工绑定当前项目的mask类
   const pageController = new PageController({ enableMask: false })
@@ -82,6 +85,12 @@ export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
     const whitelist = (window.__webmcpcli_interactiveWhitelist ?? []) as Element[]
     const exposedAttributes = (window.__webmcpcli_exposedAttributes ?? []) as string[]
 
+    // full/both 模式时自动扫描动态 tooltip（hover 候选元素 → 检测 tip → 缓存）
+    // diff 模式跳过以保持快速响应
+    if (responseMode !== 'diff') {
+      await scanForDynamicTooltips()
+    }
+
     // 生成语义化 ARIA YAML 树 + 刷新 refMap
     const { yaml, refMap } = buildA11yTree(document.body, blacklist, whitelist, {
       exposedAttributes,
@@ -104,6 +113,8 @@ export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
     const dialogAlert = detectPageDialog()
     // 检测表单校验错误，提醒 AI 优先修复
     const validationErrors = detectValidationErrors()
+    // 检测 hover 后可见的 tooltip / 浮层提示（框架 portal 插入 body 的内容）
+    const tooltipInfo = detectVisibleTooltips()
 
     // 根据 responseMode 组装 content
     let displayContent = ''
@@ -121,7 +132,7 @@ export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
       title,
       content: displayContent
     }
-    const text = `浏览器状态: ${JSON.stringify(stateObj)}${dialogAlert}${validationErrors}`
+    const text = `浏览器状态: ${JSON.stringify(stateObj)}${dialogAlert}${validationErrors}${tooltipInfo}`
     return { content: [{ type: 'text', text }] }
   }
 
@@ -159,6 +170,8 @@ export function registerPageAgentTool(options: PageAgentToolOptions = {}) {
           return await handleExecuteJavascript(args, actionContext)
         case 'searchTree':
           return await handleSearchTree(args, actionContext)
+        case 'hover':
+          return await handleHover(args, actionContext)
         default:
           await pageController.hideMask()
           // @ts-ignore

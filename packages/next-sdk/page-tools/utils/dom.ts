@@ -1,4 +1,4 @@
-import { DEFAULT_DIALOG_SELECTORS, DEFAULT_ERROR_SELECTORS } from '../constants'
+import { DEFAULT_DIALOG_SELECTORS, DEFAULT_ERROR_SELECTORS, DEFAULT_TOOLTIP_SELECTORS } from '../constants'
 
 // ─── 辅助：Shadow DOM 事件穿透 ───────────────────────────────────────────
 // 外部包 inputTextElement/selectOptionElement 派发的合成事件 composed:false，
@@ -152,4 +152,178 @@ export function detectValidationErrors(): string {
 
   if (errors.length === 0) return ''
   return `\n[校验提示] 检测到 ${errors.length} 个表单校验错误，请先修复后再继续:\n${errors.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n`
+}
+
+// ─── 辅助：检测 hover 后可见的 tooltip / 浮层提示 ────────────────────────
+// hover 操作后，框架会将 tooltip 弹窗插入到 body（portal 模式）。
+// 这些浮层在 A11y 树中可能位置分散或被剪枝，此函数显式扫描并提取文本，
+// 确保 AI 能读到 hover 触发的提示内容。
+
+/** 获取当前页面所有可见 tooltip 元素（含文本） */
+function getVisibleTooltipElements(): Array<{ el: Element; text: string }> {
+  const seen = new Set<Element>()
+  const tooltips: Array<{ el: Element; text: string }> = []
+  const selectors = (window.__webmcpcli_tooltipSelectors ?? DEFAULT_TOOLTIP_SELECTORS)
+
+  for (const selector of selectors) {
+    try {
+      for (const el of deepQuerySelectorAll(selector)) {
+        if (seen.has(el)) continue
+        // 跳过嵌套在已收集的 tooltip 元素内的子元素
+        if (Array.from(seen).some(s => s.contains(el))) continue
+
+        const rect = el.getBoundingClientRect()
+        if (rect.width < 1 || rect.height < 1) continue
+        const style = window.getComputedStyle(el as HTMLElement)
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+
+        const text = (el.textContent || '').trim().replace(/\s+/g, ' ')
+        if (text.length > 1) {
+          seen.add(el)
+          tooltips.push({ el, text })
+        }
+      }
+    } catch {
+      // 忽略选择器异常
+    }
+  }
+  return tooltips
+}
+
+export function detectVisibleTooltips(): string {
+  const tooltips = getVisibleTooltipElements().map(t => t.text)
+  if (tooltips.length === 0) return ''
+  return `\n[Tooltip 检测] hover 后检测到 ${tooltips.length} 个可见浮层提示:\n${tooltips.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n`
+}
+
+// ─── 辅助：自动 hover 扫描动态 tooltip ─────────────────────────────────
+// 对无可视标识（无 title/aria-describedby/data-tooltip）但可能触发 tip 的元素，
+// 逐个 hover → 检测新出现的 tooltip → 缓存文本 → 恢复（mouseleave），
+// 最终将 element → tooltip 文本映射存入全局缓存，供 extractTooltipText 使用。
+//
+// 启发式候选条件（满足任一）：
+// 1. CSS cursor: help（标准帮助光标）
+// 2. CSS cursor: pointer 且元素本身非交互标签（a/button/input 等）
+// 3. 文本截断（水平 text-overflow: ellipsis + scrollWidth > clientWidth，
+//    或垂直 -webkit-line-clamp + scrollHeight > clientHeight）
+// 4. class 含 tip/help/info 关键词
+
+const MAX_SCAN_CANDIDATES = 15
+const HOVER_WAIT_MS = 300
+const DISMISS_WAIT_MS = 100
+
+function isElementVisible(el: Element): boolean {
+  const rect = el.getBoundingClientRect()
+  if (rect.width < 1 || rect.height < 1) return false
+  const style = window.getComputedStyle(el as HTMLElement)
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false
+  // 必须在视口内或接近视口
+  const vh = window.innerHeight
+  const vw = window.innerWidth
+  return rect.top < vh && rect.bottom > 0 && rect.left < vw && rect.right > 0
+}
+
+function hasStaticTooltip(el: Element): boolean {
+  return !!(el.getAttribute('title') || el.getAttribute('aria-describedby') ||
+    el.getAttribute('data-tooltip') || el.getAttribute('data-tips') || el.getAttribute('data-tip') ||
+    el.hasAttribute('tioverflow') || el.hasAttribute('tiOverflow') ||
+    el.getAttribute('mattooltip') || el.getAttribute('matTooltip'))
+}
+
+function collectTooltipScanCandidates(): HTMLElement[] {
+  const candidates: HTMLElement[] = []
+  const interactiveTags = ['a', 'button', 'input', 'select', 'textarea', 'option']
+
+  for (const el of deepQuerySelectorAll('*')) {
+    if (!(el instanceof HTMLElement)) continue
+    if (candidates.length >= MAX_SCAN_CANDIDATES) break
+
+    // 跳过已有静态 tooltip 的元素（extractTooltipText 已处理）
+    if (hasStaticTooltip(el)) continue
+    // 跳过不可见元素
+    if (!isElementVisible(el)) continue
+    // 跳过已缓存的元素
+    if (window.__webmcpcli_dynamicTooltipCache?.has(el)) continue
+
+    const tag = el.tagName.toLowerCase()
+    const style = window.getComputedStyle(el)
+    const className = typeof el.className === 'string' ? el.className : ''
+
+    // 条件 1: cursor: help
+    if (style.cursor === 'help') {
+      candidates.push(el)
+      continue
+    }
+    // 条件 2: cursor: pointer 且非交互标签
+    if (style.cursor === 'pointer' && !interactiveTags.includes(tag) && !el.hasAttribute('tabindex')) {
+      candidates.push(el)
+      continue
+    }
+    // 条件 3: 文本截断（水平 ellipsis 或垂直 line-clamp）
+    const webkitLineClamp = style.webkitLineClamp
+    const hasLineClamp = webkitLineClamp && webkitLineClamp !== 'none' && webkitLineClamp !== '0'
+    if (
+      (style.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth) ||
+      (hasLineClamp && el.scrollHeight > el.clientHeight)
+    ) {
+      candidates.push(el)
+      continue
+    }
+    // 条件 4: class 含 tip/help/info
+    if (/\b(tip|help|info)\b/i.test(className)) {
+      candidates.push(el)
+      continue
+    }
+  }
+  return candidates
+}
+
+function dispatchHoverEvents(el: HTMLElement, enter: boolean) {
+  const rect = el.getBoundingClientRect()
+  const cx = rect.left + rect.width / 2
+  const cy = rect.top + rect.height / 2
+  const events = enter
+    ? [['pointerenter', false, true], ['pointerover', true, true], ['mouseenter', false, false], ['mouseover', true, false], ['mousemove', true, false]] as const
+    : [['pointerout', true, true], ['pointerleave', false, true], ['mouseout', true, false], ['mouseleave', false, false]] as const
+
+  for (const [type, bubbles, usePointer] of events) {
+    const Cls = usePointer ? PointerEvent : MouseEvent
+    el.dispatchEvent(new Cls(type, { bubbles, cancelable: true, view: window, clientX: cx, clientY: cy }))
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms))
+}
+
+export async function scanForDynamicTooltips(): Promise<void> {
+  // 初始化/重置缓存
+  if (!window.__webmcpcli_dynamicTooltipCache) {
+    window.__webmcpcli_dynamicTooltipCache = new WeakMap()
+  }
+  const cache = window.__webmcpcli_dynamicTooltipCache
+  const candidates = collectTooltipScanCandidates()
+  if (candidates.length === 0) return
+
+  // 记录扫描前已可见的 tooltip（避免误关联）
+  const beforeTooltipEls = new Set(getVisibleTooltipElements().map(t => t.el))
+
+  for (const el of candidates) {
+    // hover 触发
+    dispatchHoverEvents(el, true)
+    await sleep(HOVER_WAIT_MS)
+
+    // 检测新出现的 tooltip
+    const afterTooltips = getVisibleTooltipElements()
+    const newTooltips = afterTooltips.filter(t => !beforeTooltipEls.has(t.el))
+
+    if (newTooltips.length > 0) {
+      const text = newTooltips[0].text.substring(0, 200)
+      cache.set(el, text)
+    }
+
+    // 恢复（mouseleave 关闭 tooltip）
+    dispatchHoverEvents(el, false)
+    await sleep(DISMISS_WAIT_MS)
+  }
 }
