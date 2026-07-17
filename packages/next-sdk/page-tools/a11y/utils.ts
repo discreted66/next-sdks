@@ -302,15 +302,5 @@ export function extractTooltipText(el: Element): string {
     return matTooltip.trim().replace(/"/g, '\\"').substring(0, 200)
   }
 
-  // 5. 动态 tooltip 缓存（scanForDynamicTooltips 自动 hover 扫描发现）
-  // 覆盖无任何静态标识但 hover 后会弹出 tip 的元素
-  const dynamicCache = window.__webmcpcli_dynamicTooltipCache
-  if (dynamicCache) {
-    const cached = dynamicCache.get(el)
-    if (cached) {
-      return cached.replace(/"/g, '\\"').substring(0, 200)
-    }
-  }
-
   return ''
 }
